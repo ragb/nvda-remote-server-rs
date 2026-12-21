@@ -143,6 +143,16 @@ Each client generates a random 4-byte `nonce_prefix` per session (broadcast in `
 - Parse the decrypted plaintext as JSON and dispatch the inner message.
 - If `origin` is wrong (server lies), the wrong pairwise key is used and AEAD decryption fails — the message is rejected.
 
+### Receive-side rules
+
+Authentication alone does not stop a relay from replaying, reordering or reflecting valid ciphertexts, or from injecting plaintext. An E2E-enabled client must therefore:
+
+- **Never act on plaintext data-plane messages.** Anything other than a control-plane message or `e2e_data` (for example a plaintext `key` message) is discarded. Otherwise a relay could inject keystrokes directly.
+- **Reject replays and old messages.** The nonce's last 8 bytes are a per-direction counter. A message whose counter is less than or equal to the last one accepted from that peer is rejected. The counter only advances after the message authenticates, and is never reset without fresh keys.
+- **Reject reflected messages.** Both directions between two peers currently share one pairwise key, so a relay could send a client's own message back to it as if it came from the peer. The nonce must carry the peer's announced `nonce_prefix`. (Directional keys, as proposed in the ADR review, remove this concern.)
+
+Messages travel over TCP through one relay, so they arrive in order and the strict counter check is safe. `tests/e2e_crypto.rs` covers each rule.
+
 ### Encrypted message types
 
 All data-plane messages are encrypted when E2E is active:
