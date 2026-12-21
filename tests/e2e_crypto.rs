@@ -92,7 +92,36 @@ struct E2EClient {
     peer_keys: std::collections::HashMap<u64, Vec<u8>>,
     /// Nonce counter per peer
     nonce_counters: std::collections::HashMap<u64, u64>,
+    /// Nonce prefix each peer announced in its e2e_pubkey (identifies its sending direction)
+    peer_prefixes: std::collections::HashMap<u64, [u8; 4]>,
+    /// Highest counter accepted from each peer (None until the first message)
+    recv_counters: std::collections::HashMap<u64, u64>,
 }
+
+/// What an E2E client does with an incoming message.
+#[derive(Debug, PartialEq)]
+enum Incoming {
+    /// Control-plane message handled as-is (channel_joined, client_joined, e2e_pubkey, ...)
+    Control,
+    /// e2e_data addressed to us that authenticated and passed replay checks
+    Data(String),
+    /// e2e_data addressed to another peer
+    NotForUs,
+    /// Rejected: failed authentication, replayed/old counter, or wrong direction
+    Rejected,
+    /// Plaintext data-plane message in an E2E session: never acted on
+    PlaintextDiscarded,
+}
+
+const CONTROL_TYPES: &[&str] = &[
+    "channel_joined",
+    "client_joined",
+    "client_left",
+    "motd",
+    "ping",
+    "error",
+    "e2e_pubkey",
+];
 
 impl E2EClient {
     fn new(channel_key: &str) -> Self {
@@ -112,6 +141,67 @@ impl E2EClient {
             channel_key: channel_key.to_string(),
             peer_keys: std::collections::HashMap::new(),
             nonce_counters: std::collections::HashMap::new(),
+            peer_prefixes: std::collections::HashMap::new(),
+            recv_counters: std::collections::HashMap::new(),
+        }
+    }
+
+    /// Add a peer from its relayed e2e_pubkey message, recording its nonce prefix.
+    fn add_peer_from_msg(&mut self, peer_id: u64, pubkey_msg: &serde_json::Value) {
+        self.add_peer(peer_id, pubkey_msg["pubkey"].as_str().unwrap());
+        let prefix: [u8; 4] = BASE64
+            .decode(pubkey_msg["nonce_prefix"].as_str().unwrap())
+            .unwrap()
+            .try_into()
+            .unwrap();
+        self.peer_prefixes.insert(peer_id, prefix);
+    }
+
+    /// Receive-side rules for e2e_data from a peer:
+    /// - the nonce must carry the peer's own prefix (rejects our own messages reflected back),
+    /// - its counter must be strictly greater than the last accepted one (rejects replays),
+    /// - the counter only advances after the message authenticates.
+    fn receive(&mut self, peer_id: u64, ciphertext_b64: &str, nonce_b64: &str) -> Option<String> {
+        let nonce_bytes = BASE64.decode(nonce_b64).ok()?;
+        if nonce_bytes.len() != 24 {
+            return None;
+        }
+        if self.peer_prefixes.get(&peer_id)? != &nonce_bytes[..4] {
+            return None;
+        }
+        let counter = u64::from_be_bytes(nonce_bytes[16..24].try_into().ok()?);
+        if let Some(&last) = self.recv_counters.get(&peer_id)
+            && counter <= last
+        {
+            return None;
+        }
+        let plaintext = self.decrypt(peer_id, ciphertext_b64, nonce_b64)?;
+        self.recv_counters.insert(peer_id, counter);
+        Some(plaintext)
+    }
+
+    /// Dispatch any message from the relay the way an E2E-enabled client must.
+    fn handle_incoming(&mut self, msg: &serde_json::Value) -> Incoming {
+        let msg_type = msg["type"].as_str().unwrap_or_default();
+        if CONTROL_TYPES.contains(&msg_type) {
+            return Incoming::Control;
+        }
+        if msg_type != "e2e_data" {
+            return Incoming::PlaintextDiscarded;
+        }
+        if msg["to"].as_u64() != Some(self.user_id) {
+            return Incoming::NotForUs;
+        }
+        let (Some(origin), Some(ct), Some(nonce)) = (
+            msg["origin"].as_u64(),
+            msg["ciphertext"].as_str(),
+            msg["nonce"].as_str(),
+        ) else {
+            return Incoming::Rejected;
+        };
+        match self.receive(origin, ct, nonce) {
+            Some(plaintext) => Incoming::Data(plaintext),
+            None => Incoming::Rejected,
         }
     }
 
@@ -656,68 +746,163 @@ async fn e2e_mitm_fails_without_channel_key() {
 }
 
 // ============================================================================
-// TEST: Replay attack — replaying an old message still "decrypts" but
-// the application layer should handle dedup (we verify the crypto works)
+// TESTS: Receive-side rules — the relay can replay, reorder, reflect and
+// inject messages, so the receiving client must reject them.
 // ============================================================================
 
-#[tokio::test]
-async fn e2e_replayed_message_decrypts_identically() {
-    // Note: Replay protection is an application-layer concern, not crypto-layer.
-    // XChaCha20-Poly1305 will happily decrypt the same (ciphertext, nonce) pair
-    // multiple times. The client should track seen nonces to prevent replays.
-    // This test documents the behavior.
+/// Join two clients, exchange pubkeys through the relay and derive keys.
+async fn two_keyed_clients(
+    state: &Arc<nvdaremote_server_rs::server::ServerState>,
+    channel: &str,
+) -> (
+    tokio::io::WriteHalf<DuplexStream>,
+    tokio::io::Lines<BufReader<tokio::io::ReadHalf<DuplexStream>>>,
+    tokio::io::WriteHalf<DuplexStream>,
+    tokio::io::Lines<BufReader<tokio::io::ReadHalf<DuplexStream>>>,
+    E2EClient,
+    E2EClient,
+) {
+    let (mut w1, mut r1, uid1, mut w2, mut r2, uid2) = join_two_v3_clients(state, channel).await;
 
-    let state = setup_server();
-    let (mut w1, mut r1, uid1, mut w2, mut r2, uid2) =
-        join_two_v3_clients(&state, "e2e_replay").await;
-
-    let mut client_a = E2EClient::new("e2e_replay");
+    let mut client_a = E2EClient::new(channel);
     client_a.user_id = uid1;
-    let mut client_b = E2EClient::new("e2e_replay");
+    let mut client_b = E2EClient::new(channel);
     client_b.user_id = uid2;
 
     send_write(&mut w1, &client_a.pubkey_message()).await;
-    let msg = recv(&mut r2).await;
-    let pubkey_a_b64 = msg["pubkey"].as_str().unwrap().to_string();
-
+    let pubkey_a = recv(&mut r2).await;
     send_write(&mut w2, &client_b.pubkey_message()).await;
-    let msg = recv(&mut r1).await;
-    let pubkey_b_b64 = msg["pubkey"].as_str().unwrap().to_string();
+    let pubkey_b = recv(&mut r1).await;
 
-    client_a.add_peer(uid2, &pubkey_b_b64);
-    client_b.add_peer(uid1, &pubkey_a_b64);
+    assert_eq!(client_b.handle_incoming(&pubkey_a), Incoming::Control);
+    assert_eq!(client_a.handle_incoming(&pubkey_b), Incoming::Control);
+    client_a.add_peer_from_msg(uid2, &pubkey_b);
+    client_b.add_peer_from_msg(uid1, &pubkey_a);
 
-    // Encrypt once
+    (w1, r1, w2, r2, client_a, client_b)
+}
+
+fn e2e_data_line(to: u64, ct: &str, nonce: &str) -> String {
+    format!(r#"{{"type":"e2e_data","to":{to},"ciphertext":"{ct}","nonce":"{nonce}"}}"#)
+}
+
+#[tokio::test]
+async fn e2e_replayed_message_rejected() {
+    // The AEAD alone decrypts the same (ciphertext, nonce) pair any number of times,
+    // so a relay could replay an encrypted keystroke. The strict counter check stops it.
+    let state = setup_server();
+    let (mut w1, _r1, _w2, mut r2, mut client_a, mut client_b) =
+        two_keyed_clients(&state, "e2e_replay").await;
+    let uid2 = client_b.user_id;
+
     let (ct, nonce) = client_a.encrypt(uid2, r#"{"type":"send_SAS"}"#);
+    let line = e2e_data_line(uid2, &ct, &nonce);
+    send_write(&mut w1, &line).await;
+    send_write(&mut w1, &line).await; // replay
 
-    // Send it twice (replay)
-    let e2e_msg =
-        format!(r#"{{"type":"e2e_data","to":{uid2},"ciphertext":"{ct}","nonce":"{nonce}"}}"#);
-    send_write(&mut w1, &e2e_msg).await;
-    send_write(&mut w1, &e2e_msg).await;
+    let first = recv(&mut r2).await;
+    let replay = recv(&mut r2).await;
+    assert_eq!(first, replay, "The relay forwards the replay unchanged");
 
-    // Both decrypt to the same thing — crypto doesn't prevent replay
-    let msg1 = recv(&mut r2).await;
-    let msg2 = recv(&mut r2).await;
+    match client_b.handle_incoming(&first) {
+        Incoming::Data(d) => assert!(d.contains("send_SAS")),
+        other => panic!("First delivery must be accepted, got {other:?}"),
+    }
+    assert_eq!(
+        client_b.handle_incoming(&replay),
+        Incoming::Rejected,
+        "Replayed message must be rejected"
+    );
+}
 
-    let d1 = client_b
-        .decrypt(
-            uid1,
-            msg1["ciphertext"].as_str().unwrap(),
-            msg1["nonce"].as_str().unwrap(),
-        )
-        .unwrap();
-    let d2 = client_b
-        .decrypt(
-            uid1,
-            msg2["ciphertext"].as_str().unwrap(),
-            msg2["nonce"].as_str().unwrap(),
-        )
-        .unwrap();
+#[tokio::test]
+async fn e2e_older_message_rejected_after_newer() {
+    let state = setup_server();
+    let (mut w1, _r1, _w2, mut r2, mut client_a, mut client_b) =
+        two_keyed_clients(&state, "e2e_reorder").await;
+    let uid2 = client_b.user_id;
 
-    assert_eq!(d1, d2, "Replayed message decrypts identically");
-    assert!(d1.contains("send_SAS"), "Decrypted content is correct");
-    // NOTE: Client-side replay detection (nonce tracking) is needed to reject duplicates
+    let (ct1, n1) = client_a.encrypt(uid2, r#"{"type":"key","vk_code":1}"#);
+    let (ct2, n2) = client_a.encrypt(uid2, r#"{"type":"key","vk_code":2}"#);
+    // A malicious relay holds back message 1 and delivers it after message 2
+    send_write(&mut w1, &e2e_data_line(uid2, &ct2, &n2)).await;
+    send_write(&mut w1, &e2e_data_line(uid2, &ct1, &n1)).await;
+
+    let newer = recv(&mut r2).await;
+    let older = recv(&mut r2).await;
+    assert!(matches!(
+        client_b.handle_incoming(&newer),
+        Incoming::Data(_)
+    ));
+    assert_eq!(client_b.handle_incoming(&older), Incoming::Rejected);
+}
+
+#[tokio::test]
+async fn e2e_failed_authentication_does_not_advance_counter() {
+    let state = setup_server();
+    let (mut w1, _r1, _w2, mut r2, mut client_a, mut client_b) =
+        two_keyed_clients(&state, "e2e_noadvance").await;
+    let (uid1, uid2) = (client_a.user_id, client_b.user_id);
+
+    let (ct, nonce) = client_a.encrypt(uid2, r#"{"type":"key","vk_code":65}"#);
+
+    // Forge a message with a huge counter: it fails authentication, and must not
+    // push the receive counter forward (or every genuine message would be rejected).
+    let mut forged_nonce = BASE64.decode(&nonce).unwrap();
+    forged_nonce[16..24].copy_from_slice(&u64::MAX.to_be_bytes());
+    assert_eq!(
+        client_b.receive(uid1, &ct, &BASE64.encode(&forged_nonce)),
+        None
+    );
+
+    send_write(&mut w1, &e2e_data_line(uid2, &ct, &nonce)).await;
+    let genuine = recv(&mut r2).await;
+    assert!(
+        matches!(client_b.handle_incoming(&genuine), Incoming::Data(_)),
+        "Genuine message must still be accepted after a forged one"
+    );
+}
+
+#[tokio::test]
+async fn e2e_reflected_message_rejected() {
+    // A and B share one pairwise key for both directions. A malicious relay could
+    // send A's own message back to A, labelled as coming from B. It decrypts fine,
+    // so the receiver must check the nonce carries B's prefix (or keys must be directional).
+    let state = setup_server();
+    let (_w1, _r1, _w2, _r2, mut client_a, client_b) =
+        two_keyed_clients(&state, "e2e_reflect").await;
+    let uid2 = client_b.user_id;
+
+    let (ct, nonce) = client_a.encrypt(uid2, r#"{"type":"key","vk_code":65}"#);
+    assert!(
+        client_a.decrypt(uid2, &ct, &nonce).is_some(),
+        "Without a direction check, a reflected message decrypts"
+    );
+    assert_eq!(
+        client_a.receive(uid2, &ct, &nonce),
+        None,
+        "Reflected message must be rejected"
+    );
+}
+
+#[tokio::test]
+async fn e2e_plaintext_data_plane_message_discarded() {
+    // The relay forwards whatever a channel member sends, and a malicious relay can
+    // forge anything. An E2E client must never act on a plaintext data-plane message.
+    let state = setup_server();
+    let (mut w1, _r1, _w2, mut r2, _client_a, mut client_b) =
+        two_keyed_clients(&state, "e2e_plaintext").await;
+
+    send_write(&mut w1, r#"{"type":"key","vk_code":65,"pressed":true}"#).await;
+    let injected = recv(&mut r2).await;
+    assert_eq!(
+        injected["type"], "key",
+        "The relay forwards plaintext as-is"
+    );
+    assert_eq!(
+        client_b.handle_incoming(&injected),
+        Incoming::PlaintextDiscarded
+    );
 }
 
 // ============================================================================
